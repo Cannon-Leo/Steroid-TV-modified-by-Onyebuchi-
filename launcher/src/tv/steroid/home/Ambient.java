@@ -119,6 +119,7 @@ class Ambient extends View {
         }).start();
     }
     final List<String> sources = new ArrayList<>();
+    int ownCount;   // how many of your own photos the slideshow has right now
     final ExecutorService io = Executors.newSingleThreadExecutor();
     final Handler h = new Handler(Looper.getMainLooper());
     Bitmap cur, prev, curFg, prevFg;
@@ -251,6 +252,7 @@ class Ambient extends View {
             if (a < own.size()) mix.add(own.get(a++));
             if (b < rest.size()) mix.add(rest.get(b++));
         }
+        ownCount = own.size();
         String showing = index >= 0 && index < sources.size() ? sources.get(index) : null;
         sources.clear(); sources.addAll(mix);
         photos = want && !sources.isEmpty();

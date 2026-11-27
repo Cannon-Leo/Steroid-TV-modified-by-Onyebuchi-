@@ -103,6 +103,7 @@ public class Home extends Activity {
         // notices and approvals run even when the Look out row is hidden
         if (Config.feature("littleOffice")) OfficeService.start(this);
         Photos.changed = () -> { avatarFor = ""; loadAvatar(); ambient.reload(); }; // photos synced from the computer
+        h.post(photosWatch);   // first start of the day: your avatar and photos as soon as storage is ready
         selector = Selector.attach(this, root); // one gliding focus ring above everything
         History.listener = () -> { if (resumed) { for (Shelf sh : shelves) sh.refresh(); if (recent != null) recent.refresh(); fillIdle(); } }; // rows update as you watch
         setContentView(root);
@@ -1002,7 +1003,20 @@ public class Home extends Activity {
             }
             if (pic != null) break;
         }
-        if (pic == null) { avatar.setImageDrawable(null); avatarFor = ""; return; }
+        if (pic == null) {
+            // storage not ready yet (first minutes after power on): the copy kept in the app's own storage
+            java.io.File cache = new java.io.File(getFilesDir(), "avatar.png");
+            if (android.os.Environment.MEDIA_MOUNTED.equals(android.os.Environment.getExternalStorageState())
+                && getExternalFilesDir(Ambient.SYNCED) != null && android.os.SystemClock.elapsedRealtime() > 180_000) {
+                // 3 minutes after power on the storage is surely ready: no profile picture means you removed it
+                cache.delete();
+                Prefs.sp(this).edit().putBoolean("hadAvatar", false).apply();
+            }
+            android.graphics.Bitmap cb = cache.exists() ? BitmapFactory.decodeFile(cache.getPath()) : null;
+            if (cb != null && avatarFor.isEmpty()) { avatar.setImageBitmap(cb); avatarLetter.setText(""); avatarFor = "cache"; }
+            else if (cb == null) { avatar.setImageDrawable(null); avatarFor = ""; }
+            return;
+        }
         if ((pic.getPath() + pic.lastModified()).equals(avatarFor)) { avatarLetter.setText(""); return; } // already showing
         BitmapFactory.Options o = new BitmapFactory.Options();
         o.inJustDecodeBounds = true;
@@ -1024,8 +1038,44 @@ public class Home extends Activity {
         avatar.setImageBitmap(bm);
         avatarLetter.setText("");
         avatarFor = pic.getPath() + pic.lastModified();
+        final android.graphics.Bitmap keep = bm;   // a small copy in the app's own storage, ready at every power on
+        new Thread(() -> {
+            try (java.io.FileOutputStream fo = new java.io.FileOutputStream(new java.io.File(getFilesDir(), "avatar.png"))) {
+                keep.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, fo);
+            } catch (Exception ignored) {}
+        }).start();
+        Prefs.sp(this).edit().putBoolean("hadAvatar", true).apply();
     }
     String avatarFor = "";
+
+    /**
+     * Your avatar and photos live on the TV's shared storage, which Android makes ready a while after
+     * power on, later than the home screen starts. Until it is, the folders look empty and nothing
+     * looked again, so the first start of the day showed no avatar or photos for a long time.
+     * Now the home screen looks again every 2 seconds (up to 3 minutes) until the storage is ready and
+     * your photos are all there, then shows them at once. A restart is no longer needed.
+     */
+    int watchTries;
+    final Runnable photosWatch = new Runnable() { public void run() {
+        boolean mounted = android.os.Environment.MEDIA_MOUNTED.equals(android.os.Environment.getExternalStorageState());
+        int want = Prefs.sp(Home.this).getInt("ownPhotos", 0);
+        boolean avatarOk = !Prefs.sp(Home.this).getBoolean("hadAvatar", false) || (!avatarFor.isEmpty() && !avatarFor.equals("cache"));
+        if (mounted) {
+            if (!avatarOk) { avatarFor = avatarFor.equals("cache") ? "cache" : ""; loadAvatar(); }
+            ambient.reload();
+            int have = ambient.ownCount;
+            if (have > 0) Prefs.sp(Home.this).edit().putInt("ownPhotos", have).apply();
+            avatarOk = !Prefs.sp(Home.this).getBoolean("hadAvatar", false) || (!avatarFor.isEmpty() && !avatarFor.equals("cache"));
+            if (avatarOk && have >= Math.min(want, 1)) {   // storage ready and your photos are back
+                if (watchTries > 0) {
+                    android.util.Log.i("SteroidHome", "photos ready after " + (watchTries * 2) + " s");
+                    new Thread(() -> Photos.sync(Home.this)).start();   // and catch up with the computer
+                }
+                return;
+            }
+        }
+        if (++watchTries < 90) h.postDelayed(this, 2000);
+    }};
 
     /** A round icon button for the top bar; tries each intent in turn (devices differ). */
     View iconButton(int type, String label, Intent... intents) {
