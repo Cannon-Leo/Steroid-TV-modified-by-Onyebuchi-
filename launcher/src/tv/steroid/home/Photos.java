@@ -34,16 +34,22 @@ final class Photos {
             // a folder the TV creates itself: always writable and readable (a folder made over adb may not be)
             File dir = c.getExternalFilesDir(Ambient.SYNCED);
             if (dir == null) return;
-            boolean any = false, touched = false;
-            Set<String> keep = new HashSet<>();
+            boolean touched = false;
+            android.content.SharedPreferences sp = Prefs.sp(c);
             for (String comp : new java.util.ArrayList<>(Office.addr.keySet())) {
                 if (!Approvals.paired(c, comp)) continue;
                 Approvals.Reply r = Approvals.signed(c, comp, "GET", "/photos", null);
                 if (r.code != 200 || r.body == null) { Log.i(TAG, comp + ": no photo list (" + r.code + ")"); continue; }
-                any = true;
                 String nm = r.body.optString("name").trim(); // your name, until you set one on the TV
-                if (nm.matches("[\\p{L} .'’\\-]{1,40}")) Prefs.sp(c).edit().putString("remoteName", nm).apply();
+                if (nm.matches("[\\p{L} .'’\\-]{1,40}")) sp.edit().putString("remoteName", nm).apply();
                 JSONArray a = r.body.optJSONArray("photos");
+                // A computer that shares no photo folder (the Windows PC), or whose folder is asleep or
+                // unreadable, answers with an empty list. That used to wipe every photo and the avatar on
+                // the TV until the Mac synced again. Now only a computer that really shares a folder, and
+                // lists at least one photo, can remove photos, and only the ones it sent itself.
+                boolean shared = r.body.optBoolean("shared", a != null && a.length() > 0);
+                if (!shared || a == null || a.length() == 0) { Log.i(TAG, comp + ": shares no photos, nothing removed"); continue; }
+                Set<String> keep = new HashSet<>();
                 for (int i = 0; a != null && i < a.length() && i < 300; i++) {
                     JSONObject o = a.optJSONObject(i);
                     String name = o == null ? "" : o.optString("name");
@@ -55,11 +61,21 @@ final class Photos {
                     if (out.exists() && out.length() == size) continue;
                     if (download(c, comp, i, out, size)) { touched = true; Log.i(TAG, "got " + name); }
                 }
+                // photos you removed from this computer's folder go from the TV too (only ones it sent)
+                Set<String> before = new HashSet<>(sp.getStringSet("photosFrom_" + comp, new HashSet<>()));
+                for (String old : before) if (!keep.contains(old)) {
+                    File f = new File(dir, old);
+                    if (f.exists() && f.delete()) {
+                        touched = true;
+                        if (old.toLowerCase().startsWith("lo_profile.")) { // you removed your profile picture
+                            new File(c.getFilesDir(), "avatar.png").delete();
+                            sp.edit().putBoolean("hadAvatar", false).apply();
+                        }
+                    }
+                }
+                sp.edit().putStringSet("photosFrom_" + comp, keep).apply();
             }
-            if (any) { // photos removed from the folder go from the TV too
-                File[] fs = dir.listFiles();
-                if (fs != null) for (File f : fs) if (f.getName().startsWith("lo_") && !keep.contains(f.getName())) { f.delete(); touched = true; }
-            }
+
             Runnable r = changed;
             if (touched && r != null) History.main.post(r);
         } catch (Exception e) {

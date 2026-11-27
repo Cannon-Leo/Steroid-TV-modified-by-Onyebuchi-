@@ -1005,13 +1005,8 @@ public class Home extends Activity {
         }
         if (pic == null) {
             // storage not ready yet (first minutes after power on): the copy kept in the app's own storage
+            // kept until a computer that shares your photos says the profile picture is gone (see Photos.sync)
             java.io.File cache = new java.io.File(getFilesDir(), "avatar.png");
-            if (android.os.Environment.MEDIA_MOUNTED.equals(android.os.Environment.getExternalStorageState())
-                && getExternalFilesDir(Ambient.SYNCED) != null && android.os.SystemClock.elapsedRealtime() > 180_000) {
-                // 3 minutes after power on the storage is surely ready: no profile picture means you removed it
-                cache.delete();
-                Prefs.sp(this).edit().putBoolean("hadAvatar", false).apply();
-            }
             android.graphics.Bitmap cb = cache.exists() ? BitmapFactory.decodeFile(cache.getPath()) : null;
             if (cb != null && avatarFor.isEmpty()) { avatar.setImageBitmap(cb); avatarLetter.setText(""); avatarFor = "cache"; }
             else if (cb == null) { avatar.setImageDrawable(null); avatarFor = ""; }

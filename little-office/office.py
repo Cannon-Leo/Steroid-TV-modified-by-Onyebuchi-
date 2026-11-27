@@ -467,9 +467,13 @@ def photo_list():
     folder = os.path.expanduser(str(cfg.get("photos_folder") or ""))
     skip = set(cfg.get("photos_skip") or [])
     if not folder or not os.path.isdir(folder):
-        return []
+        return None  # this computer shares no photos: the TV must not take that as "you removed them all"
+    try:
+        names = sorted(os.listdir(folder))
+    except OSError:
+        return None  # folder there but unreadable (asleep drive, macOS privacy prompt): say nothing
     out = []
-    for n in sorted(os.listdir(folder)):
+    for n in names:
         p = os.path.join(folder, n)
         if n in skip or not PHOTO_NAME.fullmatch(n) or os.path.islink(p) or not os.path.isfile(p):
             continue
@@ -581,9 +585,11 @@ class Handler(BaseHTTPRequestHandler):
                 guard.failed(ip)
                 return self.reply(401, {"error": "not paired"})
             files = photo_list()
+            shared = files is not None
+            files = files or []
             if path == "/photos":
                 return self.reply(200, {"photos": [{"name": n, "size": os.path.getsize(p)} for n, p in files],
-                                        "name": str(config().get("name", ""))[:40]})
+                                        "shared": shared, "name": str(config().get("name", ""))[:40]})
             idx = path.split("/")[2]
             if not idx.isdigit() or int(idx) >= len(files):
                 return self.reply(404, {"error": "not found"})
