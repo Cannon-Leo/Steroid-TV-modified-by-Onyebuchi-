@@ -121,6 +121,83 @@ public class HomeKeys extends AccessibilityService {
 
     @Override protected void onServiceConnected() { android.util.Log.i("SteroidHome", "hold Home service running"); }
 
-    @Override public void onAccessibilityEvent(AccessibilityEvent event) {}
-    @Override public void onInterrupt() { h.removeCallbacks(decide); h.removeCallbacks(over); busy = false; }
+    // ---------- the TV's Bluetooth pairing window ----------
+    // Xiaomi's pairing window (com.android.tv.settings BluetoothPairingDialog) opens with nothing
+    // focused, so the remote can't reach Pair or Cancel; after 30 s the device gives up and the TV
+    // starts the search again, over and over. When that window opens, focus goes on its Pair button.
+    // If you started the pairing from Steroid's Bluetooth panel (pairing.txt names the device, written
+    // seconds before), Pair is pressed for you, but only when the window names that same device.
+    static final String TVS = "com.android.tv.settings";
+    static final java.util.regex.Pattern PAIR = java.util.regex.Pattern.compile(
+        "(?i)\\s*(pair|ok|connect|confirm|yes|accept|配对|确定|连接)\\s*");
+    int pairTries;
+
+    @Override public void onAccessibilityEvent(AccessibilityEvent ev) {
+        if (ev == null || ev.getEventType() != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return;
+        if (!TVS.contentEquals(String.valueOf(ev.getPackageName()))) return;
+        if (!String.valueOf(ev.getClassName()).contains("PairingDialog")) return;
+        pairTries = 0;
+        h.removeCallbacks(pairFocus);
+        h.postDelayed(pairFocus, 200);
+    }
+
+    final Runnable pairFocus = new Runnable() { public void run() {
+        boolean done = false;
+        try { done = fixPairing(); } catch (Throwable e) { android.util.Log.w("SteroidBT", "pairing window: " + e); }
+        if (!done && ++pairTries < 12) h.postDelayed(this, 300);
+    }};
+
+    boolean fixPairing() {
+        android.view.accessibility.AccessibilityNodeInfo root = getRootInActiveWindow();
+        if (root == null || !TVS.contentEquals(String.valueOf(root.getPackageName()))) return false;
+        java.util.List<android.view.accessibility.AccessibilityNodeInfo> all = new java.util.ArrayList<>();
+        collect(root, all, 0);
+        StringBuilder text = new StringBuilder();
+        android.view.accessibility.AccessibilityNodeInfo pair = null, firstAction = null;
+        for (android.view.accessibility.AccessibilityNodeInfo n : all) {
+            CharSequence t = n.getText();
+            if (t != null) text.append(t).append('\n');
+            android.view.accessibility.AccessibilityNodeInfo act = actionable(n);
+            if (act == null) continue;
+            if (firstAction == null) firstAction = act;
+            if (pair == null && t != null && PAIR.matcher(t).matches()) pair = act;
+        }
+        boolean named = pair != null;           // a button that says Pair (or OK, Connect...)
+        if (pair == null) pair = firstAction;   // else the first choice, which in these windows is Pair
+        if (pair == null) return false;          // not drawn yet: try again shortly
+        String asked = fromPanel();
+        if (named && asked != null && text.toString().contains(asked)) {
+            new java.io.File(getFilesDir(), "pairing.txt").delete();
+            boolean ok = pair.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK);
+            android.util.Log.i("SteroidBT", "pairing window: Pair pressed for " + asked + " (" + ok + ")");
+            return ok;
+        }
+        if (pair.isFocused()) return true;
+        boolean ok = pair.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_FOCUS);
+        android.util.Log.i("SteroidBT", "pairing window: focus on Pair (" + ok + ")");
+        return ok;
+    }
+
+    static void collect(android.view.accessibility.AccessibilityNodeInfo n, java.util.List<android.view.accessibility.AccessibilityNodeInfo> out, int depth) {
+        if (n == null || depth > 25 || out.size() > 300) return;
+        out.add(n);
+        for (int i = 0; i < n.getChildCount(); i++) collect(n.getChild(i), out, depth + 1);
+    }
+
+    /** The node itself or the nearest parent that can be focused or pressed. */
+    static android.view.accessibility.AccessibilityNodeInfo actionable(android.view.accessibility.AccessibilityNodeInfo n) {
+        for (int k = 0; n != null && k < 4; k++, n = n.getParent())
+            if (n.isVisibleToUser() && n.isEnabled() && (n.isFocusable() || n.isClickable())) return n;
+        return null;
+    }
+
+    /** The device name Steroid's panel asked to pair, if that was in the last minute. */
+    String fromPanel() {
+        java.io.File f = new java.io.File(getFilesDir(), "pairing.txt");
+        if (!f.exists() || System.currentTimeMillis() - f.lastModified() > 60_000) return null;
+        try { String s = new String(java.nio.file.Files.readAllBytes(f.toPath()), "UTF-8").trim(); return s.isEmpty() ? null : s; }
+        catch (Exception e) { return null; }
+    }
+
+    @Override public void onInterrupt() { h.removeCallbacks(decide); h.removeCallbacks(over); h.removeCallbacks(pairFocus); busy = false; }
 }

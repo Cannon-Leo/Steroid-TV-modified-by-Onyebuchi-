@@ -25,8 +25,10 @@ import java.util.List;
 /**
  * Bluetooth: a glass panel (same look as Notifications) with every paired device, whether it is
  * connected and its battery when the device reports one. OK on a device connects it, or opens its
- * page in the TV's settings. Pair a new device and Bluetooth settings open the TV's own screens,
- * trying every known way in, because the plain Android Bluetooth screen doesn't exist on this TV.
+ * page in the TV's settings. Pair a new device searches right here: nearby speakers, headphones and
+ * controllers appear below, and OK on one pairs and connects it (the TV's pairing window is answered
+ * for you by HomeKeys). If the TV won't let Steroid search, the TV's own pairing screen opens instead,
+ * and HomeKeys puts focus on its Pair button so the remote works there.
  * There is no off switch on purpose: the remote talks Bluetooth, so turning it off would leave you
  * with no way to turn it back on.
  */
@@ -39,6 +41,13 @@ final class BluetoothPanel extends FrameLayout {
     final Handler h = new Handler(Looper.getMainLooper());
     View first;
     String shown = "";
+    // pairing right here
+    LinearLayout nearby;
+    TextView pairBtn;
+    final java.util.LinkedHashMap<String, BluetoothDevice> found = new java.util.LinkedHashMap<>();
+    boolean searching, searched;
+    String pairing, nearShown = "";
+    android.content.BroadcastReceiver rx;
 
     BluetoothPanel(Home hm) {
         super(hm);
@@ -96,7 +105,8 @@ final class BluetoothPanel extends FrameLayout {
         sl.leftMargin = Ui.px(10);
         acts.addView(set, sl);
         list.addView(acts);
-        pair.setOnClickListener(v -> launch("Pairing", pairIntents()));
+        pairBtn = pair;
+        pair.setOnClickListener(v -> search());
         set.setOnClickListener(v -> { close(); openAccessories(home); });
         first = pair;
 
@@ -104,6 +114,10 @@ final class BluetoothPanel extends FrameLayout {
         devices.setOrientation(LinearLayout.VERTICAL);
         devices.setClipChildren(false);
         list.addView(devices, new LinearLayout.LayoutParams(-1, -2));
+        nearby = new LinearLayout(hm);
+        nearby.setOrientation(LinearLayout.VERTICAL);
+        nearby.setClipChildren(false);
+        list.addView(nearby, new LinearLayout.LayoutParams(-1, -2));
         fill();
         h.postDelayed(tick, 3000);
     }
@@ -186,6 +200,171 @@ final class BluetoothPanel extends FrameLayout {
             catch (Exception ignored) {}   // not on this TV, or not open to other apps: try the next
         }
         Toast.makeText(home, what + " isn't available on this TV", Toast.LENGTH_SHORT).show();
+    }
+
+    // ---------- pairing right here ----------
+
+    /** Steroid may search only with the location permission (granted at install) and location on. */
+    boolean canSearch() {
+        if (getContext().checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION)
+            != android.content.pm.PackageManager.PERMISSION_GRANTED) return false;
+        try {
+            android.location.LocationManager lm = (android.location.LocationManager) getContext().getSystemService(Context.LOCATION_SERVICE);
+            if (lm != null && !lm.isLocationEnabled()) return false;
+        } catch (Throwable ignored) {}
+        return true;
+    }
+
+    void search() {
+        BluetoothAdapter a = BluetoothAdapter.getDefaultAdapter();
+        if (a == null || !a.isEnabled() || !canSearch()) {
+            android.util.Log.i("SteroidBT", "can't search here: the TV's pairing screen instead");
+            launch("Pairing", pairIntents());
+            return;
+        }
+        listen();
+        boolean ok;
+        try { if (a.isDiscovering()) a.cancelDiscovery(); ok = a.startDiscovery(); } catch (Throwable e) { ok = false; }
+        if (!ok) { launch("Pairing", pairIntents()); return; }
+        found.clear();
+        searching = true;
+        searched = true;
+        pairBtn.setText("Searching…");
+        fillNearby();
+    }
+
+    void listen() {
+        if (rx != null) return;
+        rx = new android.content.BroadcastReceiver() {
+            @Override public void onReceive(Context c, Intent i) {
+                String act = String.valueOf(i.getAction());
+                BluetoothDevice d = i.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE);
+                if (act.equals(BluetoothDevice.ACTION_FOUND) || act.equals(BluetoothDevice.ACTION_NAME_CHANGED)) {
+                    if (d != null && d.getBondState() == BluetoothDevice.BOND_NONE && !TextUtils.isEmpty(d.getName())) {
+                        found.put(d.getAddress(), d);
+                        fillNearby();
+                    }
+                } else if (act.equals(BluetoothAdapter.ACTION_DISCOVERY_FINISHED)) {
+                    searching = false;
+                    pairBtn.setText("Search again");
+                    fillNearby();
+                } else if (act.equals(BluetoothDevice.ACTION_BOND_STATE_CHANGED) && d != null && d.getAddress().equals(pairing)) {
+                    int st = i.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, BluetoothDevice.ERROR);
+                    if (st == BluetoothDevice.BOND_BONDED) {
+                        pairing = null;
+                        found.remove(d.getAddress());
+                        Toast.makeText(home, "Paired with " + name(d), Toast.LENGTH_SHORT).show();
+                        connect(d);
+                        shown = "";
+                        fill();
+                        fillNearby();
+                    } else if (st == BluetoothDevice.BOND_NONE) {
+                        pairing = null;
+                        Toast.makeText(home, "Couldn't pair " + name(d) + ". Put it in pairing mode and try again.", Toast.LENGTH_LONG).show();
+                        fillNearby();
+                    }
+                }
+            }
+        };
+        android.content.IntentFilter f = new android.content.IntentFilter();
+        f.addAction(BluetoothDevice.ACTION_FOUND);
+        f.addAction(BluetoothDevice.ACTION_NAME_CHANGED);
+        f.addAction(BluetoothAdapter.ACTION_DISCOVERY_FINISHED);
+        f.addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED);
+        home.registerReceiver(rx, f);
+    }
+
+    void pairWith(BluetoothDevice d) {
+        BluetoothAdapter a = BluetoothAdapter.getDefaultAdapter();
+        try { if (a != null) a.cancelDiscovery(); } catch (Throwable ignored) {}
+        searching = false;
+        pairBtn.setText("Search again");
+        // HomeKeys presses Pair in the TV's pairing window, but only for this device and only for a minute
+        try { java.nio.file.Files.write(new java.io.File(home.getFilesDir(), "pairing.txt").toPath(), name(d).getBytes("UTF-8")); }
+        catch (Exception ignored) {}
+        pairing = d.getAddress();
+        boolean ok;
+        try { ok = d.createBond(); } catch (Throwable e) { ok = false; }
+        if (!ok) {
+            pairing = null;
+            Toast.makeText(home, "Couldn't start pairing " + name(d), Toast.LENGTH_SHORT).show();
+        }
+        fillNearby();
+    }
+
+    /** Audio first (speakers, headphones), then remotes and controllers, then the rest. */
+    static int rank(BluetoothDevice d) {
+        BluetoothClass c = d.getBluetoothClass();
+        int m = c == null ? 0 : c.getMajorDeviceClass();
+        return m == BluetoothClass.Device.Major.AUDIO_VIDEO ? 0 : m == BluetoothClass.Device.Major.PERIPHERAL ? 1 : 2;
+    }
+
+    void fillNearby() {
+        if (!searched) return;
+        List<BluetoothDevice> ds = new ArrayList<>(found.values());
+        ds.sort((x, y) -> rank(x) != rank(y) ? rank(x) - rank(y) : name(x).compareToIgnoreCase(name(y)));
+        if (ds.size() > 12) ds = ds.subList(0, 12);
+        StringBuilder sig = new StringBuilder().append(searching).append(pairing);
+        for (BluetoothDevice d : ds) sig.append(d.getAddress()).append(name(d));
+        if (sig.toString().equals(nearShown)) return;
+        nearShown = sig.toString();
+        View had = findFocus();
+        String hadTag = had != null && had.getTag() instanceof String ? (String) had.getTag() : null;
+        nearby.removeAllViews();
+        nearby.addView(section(searching ? "Nearby · searching…" : "Nearby · OK to pair"));
+        if (ds.isEmpty()) {
+            TextView e = Ui.text(getContext(), Ui.serifItalic, 17, 0x99FFFFFF);
+            e.setText(searching ? "Looking for devices in pairing mode…"
+                : "Nothing found. Put the device in pairing mode, then Search again.");
+            e.setPadding(Ui.px(4), 0, 0, 0);
+            nearby.addView(e);
+            return;
+        }
+        for (BluetoothDevice d : ds) {
+            View r = nearRow(d);
+            nearby.addView(r);
+            if (("n:" + d.getAddress()).equals(hadTag)) h.post(r::requestFocus);
+        }
+    }
+
+    View nearRow(BluetoothDevice d) {
+        Context c = getContext();
+        boolean busy = d.getAddress().equals(pairing);
+        LinearLayout r = new LinearLayout(c);
+        r.setTag("n:" + d.getAddress());
+        r.setFocusable(true);
+        r.setGravity(Gravity.CENTER_VERTICAL);
+        r.setPadding(Ui.px(14), Ui.px(12), Ui.px(14), Ui.px(12));
+        GradientDrawable bg = Ui.round(0x1FFFFFFF, 22);
+        r.setBackground(bg);
+        Selector.shape(r, Ui.px(22), false);
+        r.setOnFocusChangeListener((v, f) -> bg.setColor(f ? 0x47FFFFFF : 0x1FFFFFFF));
+        FrameLayout ic = new FrameLayout(c);
+        GradientDrawable ib = new GradientDrawable();
+        ib.setShape(GradientDrawable.OVAL);
+        ib.setColor(busy ? 0xE63B82F6 : 0x33FFFFFF);
+        ic.setBackground(ib);
+        ic.addView(new Icon(c, Icon.BLUETOOTH), new FrameLayout.LayoutParams(Ui.px(20), Ui.px(20), Gravity.CENTER));
+        r.addView(ic, new LinearLayout.LayoutParams(Ui.px(40), Ui.px(40)));
+        LinearLayout tx = new LinearLayout(c);
+        tx.setOrientation(LinearLayout.VERTICAL);
+        tx.setPadding(Ui.px(14), 0, 0, 0);
+        TextView nm = Ui.text(c, Ui.sansMedium, 15, 0xFFFFFFFF);
+        nm.setText(name(d));
+        nm.setSingleLine(true);
+        nm.setEllipsize(TextUtils.TruncateAt.END);
+        tx.addView(nm);
+        TextView sub = Ui.text(c, Ui.sans, 13, 0xB3FFFFFF);
+        sub.setText(kind(d) + " · " + (busy ? "Pairing…" : "OK to pair"));
+        sub.setSingleLine(true);
+        sub.setPadding(0, Ui.px(2), 0, 0);
+        tx.addView(sub);
+        r.addView(tx, new LinearLayout.LayoutParams(0, -2, 1));
+        r.setOnClickListener(v -> { if (pairing == null) pairWith(d); });
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+        lp.bottomMargin = Ui.px(10);
+        r.setLayoutParams(lp);
+        return r;
     }
 
     // ---------- devices ----------
@@ -384,6 +563,8 @@ final class BluetoothPanel extends FrameLayout {
         if (home.bluetooth != this) return;
         home.bluetooth = null;
         h.removeCallbacksAndMessages(null);
+        if (rx != null) { try { home.unregisterReceiver(rx); } catch (Exception ignored) {} rx = null; }
+        if (searching) try { BluetoothAdapter.getDefaultAdapter().cancelDiscovery(); } catch (Throwable ignored) {}
         home.quickPage.setDescendantFocusability(ViewGroup.FOCUS_AFTER_DESCENDANTS);
         animate().alpha(0f).setDuration(140).withEndAction(() -> {
             ViewGroup p = (ViewGroup) getParent();

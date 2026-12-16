@@ -38,6 +38,12 @@ if [ "$home" != "tv.steroid.home/.Home" ]; then
 fi
 # Radio visualizer reads the radio's own audio output; Android gates that behind RECORD_AUDIO.
 tv shell pm grant tv.steroid.home android.permission.RECORD_AUDIO || true
+# Bluetooth pairing inside Steroid's panel: Android allows a device search only with location
+# permission and location switched on (nothing else uses it). If refused, the panel opens the TV's own
+# pairing screen instead.
+tv shell pm grant tv.steroid.home android.permission.ACCESS_FINE_LOCATION || true
+tv shell pm grant tv.steroid.home android.permission.ACCESS_COARSE_LOCATION || true
+tv shell cmd location set-location-enabled true >/dev/null 2>&1 || tv shell settings put secure location_mode 3 >/dev/null 2>&1 || true
 # Little Office's 'needs you' notice is a small overlay over whatever is playing.
 tv shell appops set tv.steroid.home SYSTEM_ALERT_WINDOW allow || true
 R="$ROOT/backup/restore.sh"; mkdir -p "$ROOT/backup"
